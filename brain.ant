@@ -1,0 +1,202 @@
+; ── SWARM FORAGER ────────────────────────────
+; Random walk to find food, dead reckoning to
+; navigate home. Pheromone marks food for others.
+; Hit play, then try improving it!
+
+; ── Registers ──
+.alias dx   r1           ; x displacement from nest
+.alias dy   r2           ; y displacement from nest
+.alias ret  r3           ; return address for CALL
+.alias prev r4           ; the direction we stepped FROM last time
+.alias scent r6          ; scent strength
+
+; ── Pheromone ──
+.const TRAIL CH_RED      ; marks food locations
+.const HOME CH_BLUE      ; keep a gradient toward home
+.const N 1
+.const E 2
+.const S 3
+.const W 4
+
+; ── Roles (visible in simulation viewer) ──
+.tag 0 foraging
+.tag 1 homing
+
+; ──────────────────────────────────────────────
+main:
+    CARRYING
+    JNE r0 0 go_home
+    TAG foraging
+    JGT scent 0 search
+    ; initiate scent
+    SET scent 255
+
+; ── SEARCH: find food ─────────────────────────
+search:
+    ; todo: check if food is HERE
+    SNIFF HOME here r5
+    SET r0 scent
+    SUB r0 r5
+    MARK HOME r0
+    JGT scent 2 s_minscent
+    SET scent 3 ; keep above 0 so it doesn't get re-initated
+s_minscent:
+    SUB scent 2
+
+    SENSE FOOD
+    JNE r0 0 grab
+    SMELL TRAIL
+    JNE r0 0 step
+
+random:
+    RANDOM r0 4
+    ADD r0 1
+step:
+    JEQ r0 prev random ; don't step back to the cell we just came from
+    CALL ret setprev
+    CALL ret move_track
+    JMP main
+
+grab:
+    CALL ret move_track
+    PICKUP
+    SET scent 255
+    JMP main
+
+; ── GO HOME: dead reckon toward nest ──────────
+go_home:
+    TAG homing
+    SENSE NEST
+    JNE r0 0 deliver
+    ; clamp to current scent to make sure trail to food remains monotonic
+    SNIFF TRAIL here r5
+    set r7 scent ;save current scent
+    SUB scent r5
+    MARK TRAIL scent
+    set scent r7 ;restore scent
+    SUB scent 2
+    JGT scent 0 min_scent_skip
+    SET scent 0
+min_scent_skip:
+    RANDOM r0 6
+    JEQ r0 0 wander       ; sometimes random to unstick walls
+    
+    ; follow HOME trail, or fallback to dead reckoning
+    SMELL HOME
+    JNE r0 0 step
+
+    CALL ret home_dir
+    CALL ret move_track
+    JMP main
+wander:
+    RANDOM r0 4
+    ADD r0 1
+    CALL ret move_track
+    JMP main
+
+deliver:
+    CALL ret move_track
+    DROP
+    SET scent 255
+    JMP main
+
+; ══════════════════════════════════════════════
+; SUBROUTINES — CALL ret <label>, return JMP ret
+; ══════════════════════════════════════════════
+
+; set prev to opposite direction of r0
+setprev:
+   JEQ r0 N gp_n
+   JEQ r0 E gp_e
+   JEQ r0 S gp_s
+   JEQ r0 W gp_w
+   JMP ret
+gp_w:
+   SET prev E
+   JMP ret
+gp_n:
+   SET prev S
+   JMP ret
+gp_e:
+   SET prev W
+   JMP ret
+gp_s:
+   SET prev N
+   JMP ret
+
+; sets r0 to abs(r0)
+abs:
+    JGT r0 0 abs_skip
+    MUL r0 -1
+abs_skip:
+    JMP ret
+
+; set r0 to max of r0 or r5
+max:
+    JGT r0 r5 max_ret
+    SET r0 r5
+max_ret:
+    JMP ret
+
+; set r0 to distance from home
+home_dist:
+    SET r0 dy
+    SET r7 ret
+    CALL ret abs
+    SET r5 r0
+    SET r0 dx
+    CALL ret abs
+    ; r0 is abs(dx)
+    ; r5 is abs(dy)
+    ADD r0 r5
+    set ret r7
+    JMP ret
+
+; home_dir: set r0 = direction toward nest
+home_dir:
+    SET r4 dx
+    JGT dx 0 hd_dxp
+    SET r4 0
+    SUB r4 dx
+hd_dxp:
+    SET r5 dy
+    JGT dy 0 hd_dyp
+    SET r5 0
+    SUB r5 dy
+hd_dyp:
+    JGT r5 r4 hd_y
+    JGT dx 0 hd_w
+    SET r0 2
+    JMP ret
+hd_w:
+    SET r0 4
+    JMP ret
+hd_y:
+    JGT dy 0 hd_n
+    SET r0 3
+    JMP ret
+hd_n:
+    SET r0 1
+    JMP ret
+
+; move_track: MOVE r0, then update dx/dy
+move_track:
+    ; if we try to move into a wall, DON't change dx/dy
+    PROBE r0 r5
+    JEQ r5 1 mt_skip ; wall
+    MOVE r0
+    JEQ r0 1 mt_n
+    JEQ r0 2 mt_e
+    JEQ r0 3 mt_s
+    SUB dx 1
+    JMP ret
+mt_n:
+    SUB dy 1
+    JMP ret
+mt_e:
+    ADD dx 1
+    JMP ret
+mt_s:
+    ADD dy 1
+mt_skip:
+    JMP ret
