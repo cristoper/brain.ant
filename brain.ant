@@ -5,15 +5,22 @@
 .alias scratch  r1           ; can be clobbered by functions
 .alias val      r2           ; the argument and return value of functions
 .alias ret      r3           ; return address for CALL
-.alias ticks    r4           ; keep track of time
-; misc state packed into 32 bit reg (left to right)
-; unused: 11 bits
-; prev move: 3 bits ; the direction we moved FROM last turn
-; x pos: 9 bits ; signed
-; y pos: 9 bits ; signed
+; nav structure:
+; 8 bits food trail intensity
+; 8 bits home trail intensity
+; 8 bits dx centered at 127
+; 8 bits dy centered at 127
+.alias nav    r4
+; state structure
+; 1 bit N/S bias
+; 1 bit E/W bias
+; 3 bits bias weight
+; 3 bits direction to previous cell
+; 13 bits unused
+; 11 bit tick timer
 .alias state    r5
-.alias subret   r6           ; meant to save/restore ret for calling subroutines; can use for anything if don't CALL ret in your sub
-.alias scents   r7           ; array of 4 8-bit numbers to track scents: wall, explored, home, food
+.alias subret   r6           ; meant to save/restore ret for calling subroutines
+; r7 unreserved
 
 ; Constants
 .const FOOD_SCENT CH_GREEN
@@ -24,16 +31,27 @@
 .const E 2
 .const S 3
 .const W 4
+.const WALL 1
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
 .tag 1 homing
 
 main:
+    ; set initial scent strengths
+    AND nav 0       ; clear nav reg
     SET val 255
-    CALL ret set_scent_home
+    LSHIFT val 16
+    OR nav val      ; home
+    LSHIFT val 8
+    OR nav val      ; food
+    ; set initial position to 0,0
+    OR nav 32639    ; 0x7F7F
+
+    ; select direction biases and weights
+    CALL ret set_biases
 skip_init:
-    ADD ticks 1
+    ADD state 1     ; increment ticks counter
     CARRYING
     JNE r0 0 go_home
 
@@ -46,28 +64,31 @@ forage:
     set r0 val ; save current scent val
     SUB val scratch ; clamp value
     MARK HOME_SCENT val
+
     set val r0 ; restore current scent
-    SUB val 4  ; TODO: this should be 2*num_ticks since last drop
+    SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 home_min_scent_skip
     SET val 0
 home_min_scent_skip:
-    CALL ret set_scent_home
+    ; set scent home
+    AND nav 4278255615  ; 0xFF00FFFF clear home field
+    AND val 255
+    LSHIFT val 16
+    OR nav val
 
     SENSE FOOD
     JNE r0 0 grab
     SMELL FOOD_SCENT
     JNE r0 0 step
-    ; no adjacent food or food pheromone trail
+    ; no adjacent food or food pheromone trail:
     CALL ret move_rand
-    CALL ret move_track    
+    CALL ret move_track
     JMP skip_init
 grab:
     SET val r0
     CALL ret move_track
     PICKUP
-    SET val 255
-    CALL ret set_scent_food
-    JMP main
+    JMP skip_init
 step:
     ; move to direction in r0
     ; if moving back to previous position (like at end of food trail), take a
@@ -94,11 +115,15 @@ go_home:
     SUB val scratch ; clamp value
     MARK FOOD_SCENT val
     set val r0 ; restore current scent
-    SUB val 4  ; TODO: this should be 2*num_ticks since last drop
+    SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 food_min_scent_skip
     SET val 0
 food_min_scent_skip:
-    CALL ret set_scent_food
+    ; set scent food
+    AND nav 16777215    ; 0xFFFFFF clear food field
+    AND val 255
+    LSHIFT val 24
+    OR nav val
 
     ; follow HOME trail, or fallback to dead reckoning
     SMELL HOME_SCENT
@@ -110,9 +135,7 @@ deliver:
     SET val r0
     CALL ret move_track
     DROP
-    SET val 255
-    CALL ret set_scent_home
-    JMP skip_init
+    JMP main    ; re-initialize this ant for next mission
 
 ; ══════════════════════════════════════════════
 ; SUBROUTINES — CALL ret <label>, return JMP ret
@@ -124,6 +147,7 @@ deliver:
 ; ══════════════════════════════════════════════
 
 ; return random direction to move
+; TODO optimize for wall/prev instead of re-running
 move_rand:
     SET subret ret
 move_rand_loop:
@@ -207,134 +231,94 @@ move_track:
     JEQ scratch 1 mt_n
     JEQ scratch 2 mt_e
     JEQ scratch 3 mt_s
-    CALL ret get_x
-    SUB val 1
-    CALL ret set_x  ; decrement x
+    SUB nav 256   ; decrement x field
     JMP subret
 mt_n:
-    CALL ret get_y
-    SUB val 1
-    CALL ret set_y  ; decrement y
+    SUB nav 1     ; decrement y field
     JMP subret
 mt_e:
-    CALL ret get_x
-    ADD val 1
-    CALL ret set_x
+    ADD nav 256   ; increment x field
     JMP subret
 mt_s:
-    CALL ret get_y
-    ADD val 1
-    CALL ret set_y
+    ADD nav 1     ; increment y field
 mt_skip:
     JMP subret
 
 get_prev:
     SET val state
-    RSHIFT val 18
-    AND val 7       ; 0x7
+    RSHIFT val 24
+    AND val 7        ; 0x7
     JMP ret
 
 set_prev:
-    AND state 4293132287    ; 0xFFE3FFFF clear prev bits
-    LSHIFT val 18
+    AND state 4177526783    ; 0xF8FFFFFF clear prev field
+    LSHIFT val 24
     OR state val
     JMP ret
 
 get_x:
-    SET val state
-    RSHIFT val 9
-    AND val 255 ; 0xFF
-    SET scratch state
-    AND scratch 131072   ; 0x20000  x sign bit
-    JEQ scratch 0 get_x_pos
-    MUL val -1
-get_x_pos:
+    SET val nav
+    RSHIFT val 8
+    AND val 255
+    SUB val 127
     JMP ret
 
 get_y:
-    SET val state
-    AND val 255             ; 0xFF
-    SET scratch state
-    AND scratch 256          ; 0x100 y sign bit
-    JEQ scratch 0 get_y_pos
-    MUL val -1
-get_y_pos:
+    SET val nav
+    AND val 255
+    SUB val 127
     JMP ret
 
 set_x:
-    AND state 4294705663    ; 0xFFFC01FF    ; clear x field
-    JGT val 0 set_x_pos
-    OR state 131072         ; 0x20000 set x sign bit
-    MUL val -1
-    JMP set_x_all
-set_x_pos:
-    AND state 4294705151    ; 0xfffbffff clear x sign bit
-set_x_all:
-    LSHIFT val 9
-    OR state val
+    AND nav 4294902015      ; 0xFFFF00FF clear dx
+    ADD val 127
+    LSHIFT val 8
+    OR nav val
     JMP ret
 
 set_y:
-    AND state 4294966784    ; 0xFFFFFE00    ; clear y pos
-    JGT val 0 set_y_pos
-    OR state 256            ; 0x100         ; set y sign bit
-    MUL val -1
-    JMP set_y_all
-set_y_pos:
-    AND state 4294967039    ; 0xFFFFFEFF    ; clear y sign bit
-set_y_all:
-    OR state val
+    AND nav 4294967040      ; 0xFFFF00 clear dy
+    ADD val 127
+    OR nav val
     JMP ret
 
 ; ------ scents -----
-; wall, explored, home, food
-
-; return current food strength
-scent_wall:
-    SET val scents
-    RSHIFT val 24
-    AND val 255
-    JMP ret
-
-; return home scent strength
-scent_explored:
-    SET val scents
-    RSHIFT val 16
-    AND val 255             ; 0xFF mask
-    JMP ret
-
-; return wall scent strength
 scent_home:
-    SET val scents
-    RSHIFT val 8
+    SET val nav
+    RSHIFT val 16
     AND val 255             ; 0xFF
     JMP ret
 
-; return explored scent strength
 scent_food:
-    SET val scents
+    SET val nav
+    RSHIFT val 24
     AND val 255             ; 0xFF
-    JMP ret
-
-set_scent_wall:
-    AND scents 16777215     ; 0x00FFFFFF
-    LSHIFT val 24
-    OR scents val
-    JMP ret
-
-set_scent_explored:
-    AND scents 4278255615   ; 0xFF00FFFF
-    LSHIFT val 16
-    OR scents val
     JMP ret
 
 set_scent_home:
-    AND scents 4294902015   ; 0xFFFF00FF
-    LSHIFT val 8
-    OR scents val
+    AND nav 4278255615      ; 0xFF00FFFF clear home field
+    AND val 0xFF
+    LSHIFT val 16
+    OR nav val
     JMP ret
 
 set_scent_food:
-    AND scents 4294967040   ; 0xFFFFFF00
-    OR scents val
+    AND nav 16777215        ; 0x00FFFF clear food field
+    AND val 0xFF
+    LSHIFT val 24
+    OR nav val
+    JMP ret
+
+; ----
+set_biases:
+    AND state 33554431  ; 0x01FFFFFF clear bias fields
+    RANDOM r0 2
+    RANDOM val 2
+    LSHIFT r0 31
+    LSHIFT val 30
+    OR state r0        ; N/S
+    OR state val       ; EW
+    RANDOM val 8
+    LSHIFT val 27
+    OR state val       ; weight
     JMP ret
