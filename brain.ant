@@ -1,18 +1,25 @@
 ; ── SWARM FORAGER ────────────────────────────
-; Random walk to find food, dead reckoning to
-; navigate home. Pheromone marks food for others.
-; Hit play, then try improving it!
 
-; ── Registers ──
-.alias dx   r1           ; x displacement from nest
-.alias dy   r2           ; y displacement from nest
-.alias ret  r3           ; return address for CALL
-.alias prev r4           ; the direction we stepped FROM last time
-.alias scent r6          ; scent strength
+; ABI
+; r0 used by directives
+.alias scratch  r1           ; can be clobbered by functions
+.alias val      r2           ; the argument and return value of functions; can get clobbered
+.alias ret      r3           ; return address for CALL
+.alias ticks    r4           ; keep track of time
+; misc state packed into 32 bit reg (left to right)
+; unused: 11 bits
+; prev move: 3 bits ; the direction we moved FROM last turn
+; x pos: 9 bits ; signed
+; y pos: 9 bits ; signed
+.alias state    r5
+.alias subret   r6           ; meant to save/restore ret for calling subroutines; can use for anything if don't CALL ret in your sub
+.alias scents   r7           ; array of 4 8-bit numbers to track scents: food, home, wall, explored
 
-; ── Pheromone ──
-.const TRAIL CH_RED      ; marks food locations
-.const HOME CH_BLUE      ; keep a gradient toward home
+; Constants
+.const FOOD_SCENT CH_GREEN
+.const HOME_SCENT CH_BLUE
+.const WALL_SCENT CH_RED
+.const EXPLORED_SCENT CH_YELLOW
 .const N 1
 .const E 2
 .const S 3
@@ -22,181 +29,317 @@
 .tag 0 foraging
 .tag 1 homing
 
-; ──────────────────────────────────────────────
 main:
+    JNE state 0 skip_init
+    SET val 255
+    CALL ret set_scent_home
+skip_init:
+    ADD ticks 1
     CARRYING
     JNE r0 0 go_home
-    TAG foraging
-    JGT scent 0 search
-    ; initiate scent
-    SET scent 255
 
-; ── SEARCH: find food ─────────────────────────
-search:
-    ; todo: check if food is HERE
-    SNIFF HOME here r5
-    SET r0 scent
-    SUB r0 r5
-    MARK HOME r0
-    JGT scent 2 s_minscent
-    SET scent 3 ; keep above 0 so it doesn't get re-initated
-s_minscent:
-    SUB scent 2
+forage:
+    TAG foraging
+
+    ; lay down homing trail
+    CALL ret scent_home
+    SNIFF HOME_SCENT here scratch
+    set r0 val ; save current scent val
+    SUB val scratch ; clamp value
+    MARK HOME_SCENT val
+    set val r0 ; restore current scent
+    SUB val 4  ; TODO: this should be 2*num_ticks since last drop
+    JGT val 0 home_min_scent_skip
+    SET val 0
+home_min_scent_skip:
+    CALL ret set_scent_home
 
     SENSE FOOD
     JNE r0 0 grab
-    SMELL TRAIL
+    SMELL FOOD_SCENT
     JNE r0 0 step
-
-random:
-    RANDOM r0 4
-    ADD r0 1
-step:
-    JEQ r0 prev random ; don't step back to the cell we just came from
-    CALL ret setprev
-    CALL ret move_track
+    ; no adjacent food or food pheromone trail
+    CALL ret move_rand
+    CALL ret move_track    
     JMP main
-
 grab:
+    SET val r0
     CALL ret move_track
     PICKUP
-    SET scent 255
+    SET val 255
+    CALL ret set_scent_food
+    JMP main
+step:
+    ; move to direction in r0
+    ; if moving back to previous position (like at end of food trail), take a
+    ; random step instead
+    CALL ret get_prev
+    JNE val r0 step_ahead
+    CALL ret move_rand
+    CALL ret move_track
+    JMP main
+step_ahead:
+    SET val r0
+    CALL ret move_track
     JMP main
 
-; ── GO HOME: dead reckon toward nest ──────────
 go_home:
     TAG homing
     SENSE NEST
     JNE r0 0 deliver
-    ; clamp to current scent to make sure trail to food remains monotonic
-    SNIFF TRAIL here r5
-    set r7 scent ;save current scent
-    SUB scent r5
-    MARK TRAIL scent
-    set scent r7 ;restore scent
-    SUB scent 2
-    JGT scent 0 min_scent_skip
-    SET scent 0
-min_scent_skip:
-    RANDOM r0 6
-    JEQ r0 0 wander       ; sometimes random to unstick walls
-    
+
+    ; lay down food trail
+    CALL ret scent_food
+    SNIFF FOOD_SCENT here scratch
+    set r0 val ; save current scent val
+    SUB val scratch ; clamp value
+    MARK FOOD_SCENT val
+    set val r0 ; restore current scent
+    SUB val 4  ; TODO: this should be 2*num_ticks since last drop
+    JGT val 0 food_min_scent_skip
+    SET val 0
+food_min_scent_skip:
+    CALL ret set_scent_food
+
     ; follow HOME trail, or fallback to dead reckoning
-    SMELL HOME
+    SMELL HOME_SCENT
     JNE r0 0 step
-
     CALL ret home_dir
+    ; 
     CALL ret move_track
     JMP main
-wander:
-    RANDOM r0 4
-    ADD r0 1
-    CALL ret move_track
-    JMP main
-
 deliver:
+    SET val r0
     CALL ret move_track
     DROP
-    SET scent 255
+    SET val 255
+    CALL ret set_scent_home
     JMP main
 
 ; ══════════════════════════════════════════════
 ; SUBROUTINES — CALL ret <label>, return JMP ret
+; Inside subroutine remember to save/restore ret
+; SET r0 ret
+; CALL ret subroutine
+; SET ret r0
+; JMP ret
 ; ══════════════════════════════════════════════
 
-; set prev to opposite direction of r0
-setprev:
-   JEQ r0 N gp_n
-   JEQ r0 E gp_e
-   JEQ r0 S gp_s
-   JEQ r0 W gp_w
+; return random direction to move
+move_rand:
+    SET subret ret
+move_rand_loop:
+    RANDOM val 4
+    ADD val 1
+    PROBE val 
+    JEQ r0 1 move_rand_loop ; don't move into wall
+    SET scratch val
+    CALL ret get_prev
+    JEQ val scratch move_rand_loop ; don't step back to the cell we just came from
+    SET val scratch
+    JMP subret
+
+; return opposite direction
+opposite_dir:
+   JEQ val N gp_n
+   JEQ val E gp_e
+   JEQ val S gp_s
+   JEQ val W gp_w
    JMP ret
 gp_w:
-   SET prev E
+   SET val E
    JMP ret
 gp_n:
-   SET prev S
+   SET val S
    JMP ret
 gp_e:
-   SET prev W
+   SET val W
    JMP ret
 gp_s:
-   SET prev N
+   SET val N
    JMP ret
 
-; sets r0 to abs(r0)
-abs:
-    JGT r0 0 abs_skip
-    MUL r0 -1
-abs_skip:
-    JMP ret
-
-; set r0 to max of r0 or r5
-max:
-    JGT r0 r5 max_ret
-    SET r0 r5
-max_ret:
-    JMP ret
-
-; set r0 to distance from home
-home_dist:
-    SET r0 dy
-    SET r7 ret
-    CALL ret abs
-    SET r5 r0
-    SET r0 dx
-    CALL ret abs
-    ; r0 is abs(dx)
-    ; r5 is abs(dy)
-    ADD r0 r5
-    set ret r7
-    JMP ret
-
-; home_dir: set r0 = direction toward nest
+; home_dir: set val = direction toward nest
 home_dir:
-    SET r4 dx
-    JGT dx 0 hd_dxp
-    SET r4 0
-    SUB r4 dx
-hd_dxp:
-    SET r5 dy
-    JGT dy 0 hd_dyp
-    SET r5 0
-    SUB r5 dy
-hd_dyp:
-    JGT r5 r4 hd_y
-    JGT dx 0 hd_w
-    SET r0 2
-    JMP ret
-hd_w:
-    SET r0 4
-    JMP ret
-hd_y:
-    JGT dy 0 hd_n
-    SET r0 3
-    JMP ret
+    SET subret ret
+    RANDOM r0 2
+    JEQ r0 0 hd_x_first
+    CALL ret get_y
+    JGT val 0 hd_n
+    JLT val 0 hd_s
+    CALL ret get_x
+    JGT val 0 hd_w
+    JLT val 0 hd_e
+hd_x_first:
+    CALL ret get_x
+    JGT val 0 hd_w
+    JLT val 0 hd_e
+    CALL ret get_y
+    JGT val 0 hd_n
+    JLT val 0 hd_s
 hd_n:
-    SET r0 1
-    JMP ret
+    SET val N
+    JMP hd_wall_check
+hd_s:
+    SET val S
+    JMP hd_wall_check
+hd_e:
+    SET val E
+    JMP hd_wall_check
+hd_w:
+    SET val W
+hd_wall_check:
+    PROBE val
+    JNE r0 1 hd_no_wall
+    RANDOM val 4
+    ADD val 1
+    JMP hd_wall_check
+hd_no_wall:
+    JMP subret
 
-; move_track: MOVE r0, then update dx/dy
+; move_track: MOVE val, then update dx/dy
 move_track:
     ; if we try to move into a wall, DON't change dx/dy
-    PROBE r0 r5
-    JEQ r5 1 mt_skip ; wall
-    MOVE r0
-    JEQ r0 1 mt_n
-    JEQ r0 2 mt_e
-    JEQ r0 3 mt_s
-    SUB dx 1
-    JMP ret
+    SET subret ret
+    PROBE val
+    JEQ r0 1 mt_skip ; wall
+    JEQ val 0 mt_skip ; no move
+    ; track previous cell
+    SET scratch val
+    CALL ret opposite_dir   ; val = opposite(dir)
+    CALL ret set_prev       ; prev = val
+    SET val scratch
+    MOVE val
+    JEQ val 1 mt_n
+    JEQ val 2 mt_e
+    JEQ val 3 mt_s
+    CALL ret get_x
+    SUB val 1
+    CALL ret set_x  ; decrement x
+    JMP subret
 mt_n:
-    SUB dy 1
-    JMP ret
+    CALL ret get_y
+    SUB val 1
+    CALL ret set_y  ; decrement y
+    JMP subret
 mt_e:
-    ADD dx 1
-    JMP ret
+    CALL ret get_x
+    ADD val 1
+    CALL ret set_x
+    JMP subret
 mt_s:
-    ADD dy 1
+    CALL ret get_y
+    ADD val 1
+    CALL ret set_y
 mt_skip:
+    JMP subret
+
+get_prev:
+    SET val state
+    RSHIFT val 18
+    AND val 7       ; 0x7
+    JMP ret
+
+set_prev:
+    AND state 4293132287    ; 0xFFE3FFFF clear prev bits
+    LSHIFT val 18
+    OR state val
+    JMP ret
+
+get_x:
+    SET val state
+    RSHIFT val 9
+    AND val 255 ; 0xFF
+    SET scratch state
+    AND scratch 131072   ; 0x20000  x sign bit
+    JEQ scratch 0 get_x_pos
+    MUL val -1
+get_x_pos:
+    JMP ret
+
+get_y:
+    SET val state
+    AND val 255             ; 0xFF
+    SET scratch state
+    AND scratch 256          ; 0x100 y sign bit
+    JEQ scratch 0 get_y_pos
+    MUL val -1
+get_y_pos:
+    JMP ret
+
+set_x:
+    AND state 4294705663    ; 0xFFFC01FF    ; clear x field
+    JGT val 0 set_x_pos
+    OR state 131072         ; 0x20000 set x sign bit
+    MUL val -1
+    JMP set_x_all
+set_x_pos:
+    AND state 4294705151    ; 0xfffbffff clear x sign bit
+set_x_all:
+    LSHIFT val 9
+    OR state val
+    JMP ret
+
+set_y:
+    AND state 4294966784    ; 0xFFFFFE00    ; clear y pos
+    JGT val 0 set_y_pos
+    OR state 256            ; 0x100         ; set y sign bit
+    MUL val -1
+    JMP set_y_all
+set_y_pos:
+    AND state 4294967039    ; 0xFFFFFEFF    ; clear y sign bit
+set_y_all:
+    OR state val
+    JMP ret
+
+; ------ scents -----
+
+; return current food strength
+scent_food:
+    SET val scents
+    RSHIFT val 24
+    AND val 255
+    JMP ret
+
+; return home scent strength
+scent_home:
+    SET val scents
+    RSHIFT val 16
+    AND val 255             ; 0xFF mask
+    JMP ret
+
+; return wall scent strength
+scent_wall:
+    SET val scents
+    RSHIFT val 8
+    AND val 255             ; 0xFF
+    JMP ret
+
+; return explored scent strength
+scent_explored:
+    SET val scents
+    AND val 255             ; 0xFF
+    JMP ret
+
+set_scent_food:
+    AND scents 16777215     ; 0x00FFFFFF
+    LSHIFT val 24
+    OR scents val
+    JMP ret
+
+set_scent_home:
+    AND scents 4278255615   ; 0xFF00FFFF
+    LSHIFT val 16
+    OR scents val
+    JMP ret
+
+set_scent_wall:
+    AND scents 4294902015   ; 0xFFFF00FF
+    LSHIFT val 8
+    OR scents val
+    JMP ret
+
+set_scent_explored:
+    AND scents 4294967040   ; 0xFFFFFF00
+    OR scents val
     JMP ret
