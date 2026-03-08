@@ -3,7 +3,7 @@
 ; ABI
 ; r0 used by directives
 .alias scratch  r1           ; can be clobbered by functions
-.alias val      r2           ; the argument and return value of functions; can get clobbered
+.alias val      r2           ; the argument and return value of functions
 .alias ret      r3           ; return address for CALL
 .alias ticks    r4           ; keep track of time
 ; misc state packed into 32 bit reg (left to right)
@@ -13,7 +13,7 @@
 ; y pos: 9 bits ; signed
 .alias state    r5
 .alias subret   r6           ; meant to save/restore ret for calling subroutines; can use for anything if don't CALL ret in your sub
-.alias scents   r7           ; array of 4 8-bit numbers to track scents: food, home, wall, explored
+.alias scents   r7           ; array of 4 8-bit numbers to track scents: wall, explored, home, food
 
 ; Constants
 .const FOOD_SCENT CH_GREEN
@@ -30,7 +30,6 @@
 .tag 1 homing
 
 main:
-    JNE state 0 skip_init
     SET val 255
     CALL ret set_scent_home
 skip_init:
@@ -61,7 +60,7 @@ home_min_scent_skip:
     ; no adjacent food or food pheromone trail
     CALL ret move_rand
     CALL ret move_track    
-    JMP main
+    JMP skip_init
 grab:
     SET val r0
     CALL ret move_track
@@ -77,11 +76,11 @@ step:
     JNE val r0 step_ahead
     CALL ret move_rand
     CALL ret move_track
-    JMP main
+    JMP skip_init
 step_ahead:
     SET val r0
     CALL ret move_track
-    JMP main
+    JMP skip_init
 
 go_home:
     TAG homing
@@ -105,16 +104,15 @@ food_min_scent_skip:
     SMELL HOME_SCENT
     JNE r0 0 step
     CALL ret home_dir
-    ; 
     CALL ret move_track
-    JMP main
+    JMP skip_init
 deliver:
     SET val r0
     CALL ret move_track
     DROP
     SET val 255
     CALL ret set_scent_home
-    JMP main
+    JMP skip_init
 
 ; ══════════════════════════════════════════════
 ; SUBROUTINES — CALL ret <label>, return JMP ret
@@ -144,9 +142,6 @@ opposite_dir:
    JEQ val N gp_n
    JEQ val E gp_e
    JEQ val S gp_s
-   JEQ val W gp_w
-   JMP ret
-gp_w:
    SET val E
    JMP ret
 gp_n:
@@ -208,11 +203,10 @@ move_track:
     SET scratch val
     CALL ret opposite_dir   ; val = opposite(dir)
     CALL ret set_prev       ; prev = val
-    SET val scratch
-    MOVE val
-    JEQ val 1 mt_n
-    JEQ val 2 mt_e
-    JEQ val 3 mt_s
+    MOVE scratch
+    JEQ scratch 1 mt_n
+    JEQ scratch 2 mt_e
+    JEQ scratch 3 mt_s
     CALL ret get_x
     SUB val 1
     CALL ret set_x  ; decrement x
@@ -293,53 +287,54 @@ set_y_all:
     JMP ret
 
 ; ------ scents -----
+; wall, explored, home, food
 
 ; return current food strength
-scent_food:
+scent_wall:
     SET val scents
     RSHIFT val 24
     AND val 255
     JMP ret
 
 ; return home scent strength
-scent_home:
+scent_explored:
     SET val scents
     RSHIFT val 16
     AND val 255             ; 0xFF mask
     JMP ret
 
 ; return wall scent strength
-scent_wall:
+scent_home:
     SET val scents
     RSHIFT val 8
     AND val 255             ; 0xFF
     JMP ret
 
 ; return explored scent strength
-scent_explored:
+scent_food:
     SET val scents
     AND val 255             ; 0xFF
     JMP ret
 
-set_scent_food:
+set_scent_wall:
     AND scents 16777215     ; 0x00FFFFFF
     LSHIFT val 24
     OR scents val
     JMP ret
 
-set_scent_home:
+set_scent_explored:
     AND scents 4278255615   ; 0xFF00FFFF
     LSHIFT val 16
     OR scents val
     JMP ret
 
-set_scent_wall:
+set_scent_home:
     AND scents 4294902015   ; 0xFFFF00FF
     LSHIFT val 8
     OR scents val
     JMP ret
 
-set_scent_explored:
+set_scent_food:
     AND scents 4294967040   ; 0xFFFFFF00
     OR scents val
     JMP ret
