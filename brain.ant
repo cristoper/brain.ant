@@ -33,6 +33,10 @@
 .const W 4
 .const WALL 1
 
+.const BORED_TICKS 150
+.const NONRAND_TICKS 30
+.const RAND_TICKS 5
+
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
 .tag 1 homing
@@ -59,6 +63,7 @@ forage:
     TAG foraging
 
     ; lay down homing trail
+    ; TODO small optimization skip marking if scent_home = 0
     CALL ret scent_home
     SNIFF HOME_SCENT here scratch
     set r0 val ; save current scent val
@@ -81,7 +86,7 @@ home_min_scent_skip:
     SMELL FOOD_SCENT
     JNE r0 0 step
     ; no adjacent food or food pheromone trail:
-    CALL ret move_rand
+    CALL ret move_bias
     CALL ret move_track
     JMP skip_init
 grab:
@@ -109,6 +114,7 @@ go_home:
     JNE r0 0 deliver
 
     ; lay down food trail
+    ; TODO small optimization skip marking if scent_home = 0
     CALL ret scent_food
     SNIFF FOOD_SCENT here scratch
     set r0 val ; save current scent val
@@ -146,8 +152,52 @@ deliver:
 ; JMP ret
 ; ══════════════════════════════════════════════
 
+; return direction to move according to n/s and e/w bias
+move_bias:
+    SET r7 ret
+    ; get ticks
+    SET scratch state
+    AND scratch 2047        ; 0x000007FF
+
+    ; every BORED_TICKS ticks reverse biases
+    MOD scratch BORED_TICKS
+    JNE scratch 0 mb_no_reverse
+    XOR state 3221225472    ; C0000000
+mb_no_reverse:
+    ; every NONRAND_TICKS ticks move randomly for NUM_RAND_TICKS ticks
+    MOD scratch NONRAND_TICKS
+    JGT scratch RAND_TICKS mb_no_rand
+    ; TODO inline version of move_rand?
+    CALL ret move_rand
+    JMP r7
+mb_no_rand:
+    SET scratch state
+    RSHIFT scratch 27
+    AND scratch 7
+    RANDOM r0 8
+    JGT scratch r0 mb_ns
+    SET scratch state
+    RSHIFT scratch 30
+    AND scratch 1           ; scratch = E/W bool
+    JEQ scratch 1 mb_e
+    SET val W
+    JMP r7
+mb_e:
+    SET val E
+    JMP r7
+mb_ns:
+    SET val state
+    RSHIFT val 31
+    AND val 1           ; scratch = N/S bool
+    JEQ val 0 mb_s
+    ; val is already set to 1==N
+    JMP r7
+mb_s:
+    SET val S
+    JMP r7
+
 ; return random direction to move
-; TODO optimize for wall/prev instead of re-running
+; TODO optimize for wall/prev instead of rejection loop
 move_rand:
     SET subret ret
 move_rand_loop:
