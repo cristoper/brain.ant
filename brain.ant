@@ -285,42 +285,81 @@ move_track:
     PROBE val
     JNE r0 WALL mt_no_wall
 mt_is_wall:
+    ; follow clockwise for n-biased
+    ; and counterclockwise for s-biased
+    SET scratch state
+    RSHIFT scratch 31
+    AND scratch 1           ; scratch = n/s
     JEQ val N mt_wall_n
     JEQ val E mt_wall_e
     JEQ val S mt_wall_s
-    ; TODO hardcode wall following as clockwise for now
+    JEQ scratch 0 mt_wall_w_cc
     SET val N
     JMP mt_check_corner
-mt_wall_n:
-    SET val E
-    JMP mt_check_corner
-mt_wall_e:
+mt_wall_w_cc:
     SET val S
     JMP mt_check_corner
-mt_wall_s:
+
+mt_wall_n:
+    JEQ scratch 0 mt_wall_n_cc
+    SET val E
+    JMP mt_check_corner
+mt_wall_n_cc:
     SET val W
+    JMP mt_check_corner
+
+mt_wall_e:
+    JEQ scratch 0 mt_wall_e_cc
+    SET val S
+    JMP mt_check_corner
+mt_wall_e_cc:
+    SET val N
+    JMP mt_check_corner
+
+mt_wall_s:
+    JEQ scratch 0 mt_wall_s_cc
+    SET val W
+    JMP mt_check_corner
+mt_wall_s_cc:
+    SET val E
 mt_check_corner:
-    SNIFF WALL_SCENT val
-    JNE r0 0 mt_is_corner
     PROBE val
     JNE r0 WALL mt_no_wall
 mt_is_corner:
-    ; back out
+    ; continue around
     ;MARK WALL_SCENT 255
     JEQ val N mt_corner_n
     JEQ val E mt_corner_e
     JEQ val S mt_corner_s
+    JEQ scratch 0 mt_corner_w_cc
     SET val N
     JMP mt_no_wall
+mt_corner_w_cc:
+    SET val S
+    JMP mt_no_wall
+
 mt_corner_n:
+    JEQ scratch 0 mt_corner_w_cc
     SET val E
     JMP mt_no_wall
-mt_corner_e:
-    SET val S
-    JMP mt_check_corner
-mt_corner_s:
+mt_corner_n_cc:
     SET val W
+    JMP mt_no_wall
 
+mt_corner_e:
+    JEQ scratch 0 mt_corner_e_cc
+    SET val S
+    JMP mt_no_wall
+mt_corner_e_cc:
+    SET val N
+    JMP mt_no_wall
+
+mt_corner_s:
+    JEQ scratch 0 mt_corner_s_cc
+    SET val W
+    JMP mt_no_wall
+mt_corner_s_cc:
+    SET val E
 mt_no_wall:
     ; track previous cell
     SET scratch val
