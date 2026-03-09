@@ -26,7 +26,7 @@
 .const FOOD_SCENT CH_GREEN
 .const HOME_SCENT CH_BLUE
 .const WALL_SCENT CH_RED
-.const EXPLORED_SCENT CH_YELLOW
+.const LONGFOOD_SCENT CH_YELLOW
 .const N 1
 .const E 2
 .const S 3
@@ -85,8 +85,34 @@ home_min_scent_skip:
 
     SENSE FOOD
     JNE r0 0 grab
+
+    ; monotonic FOOD trail?
     SMELL FOOD_SCENT
     JNE r0 0 step
+
+    ; no reliable FOOD but maybe LONGFOOD trail
+    ; unlike SMELL, follow any scent WEAKER than our current cell
+    ; first use fast SMELL instruction to see if we are next to a scent trail
+    SMELL LONGFOOD_SCENT
+    JEQ r0 0 gh_longsmell_none
+    ; TODO: no need to check the scent we just found in r0
+    SET r7 0            ; loop direction
+    SET val 0           ; min direction
+    SET scratch 255     ; min intensity
+gh_smell_food:
+    ADD r7 1
+    JEQ r7 5 gh_smell_done
+    SNIFF LONGFOOD_SCENT r7
+    JEQ r0 0 gh_smell_food
+    JGT r0 scratch gh_smell_food
+    SET scratch r0 ; new min
+    SET val r7
+    JMP gh_smell_food
+gh_smell_done:
+    SET r0 val
+    JNE r0 0 step
+gh_longsmell_none:
+
     ; no adjacent food or food pheromone trail:
     CALL ret move_bias
     CALL ret move_track
@@ -123,7 +149,7 @@ go_home:
     SUB val scratch ; clamp value
     MARK FOOD_SCENT val
     set val r0 ; restore current scent
-    SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
+    SUB val 2  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 food_min_scent_skip
     SET val 0
 food_min_scent_skip:
@@ -132,6 +158,12 @@ food_min_scent_skip:
     AND val 255
     LSHIFT val 24
     OR nav val
+
+    ; lay down long food trail
+    SNIFF LONGFOOD_SCENT here scratch
+    SET r0 255
+    SUB r0 scratch
+    MARK LONGFOOD_SCENT r0
 
     ; follow HOME trail, or fallback to wall-following/direct reckoning
     SMELL HOME_SCENT
@@ -155,6 +187,9 @@ deliver:
     SET val r0
     CALL ret move_track
     DROP
+    ; move back toward food source
+    CALL ret get_prev
+    MOVE val
     ; reset ticks
     ;AND state 4294965248   ; 0xFFFFF800
     JMP main    ; re-initialize this ant for next mission
