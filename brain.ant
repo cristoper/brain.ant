@@ -33,9 +33,9 @@
 .const W 4
 .const WALL 1
 
-.const BORED_TICKS 150
-.const NONRAND_TICKS 30
-.const RAND_TICKS 5
+.const BORED_TICKS 180
+.const NONRAND_TICKS 50
+.const RAND_TICKS 4
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
@@ -61,6 +61,8 @@ skip_init:
 
 forage:
     TAG foraging
+    ; mark cell as explored
+    ;MARK EXPLORED_SCENT 255
 
     ; lay down homing trail
     ; TODO small optimization skip marking if scent_home = 0
@@ -131,9 +133,21 @@ food_min_scent_skip:
     LSHIFT val 24
     OR nav val
 
-    ; follow HOME trail, or fallback to dead reckoning
+    ; follow HOME trail, or fallback to wall-following/direct reckoning
     SMELL HOME_SCENT
     JNE r0 0 step
+
+   ; ; follow walls
+   ;  SET r0 0
+; home_follow_wall:
+   ;  ADD r0 1
+   ;  JEQ r0 5 home_direct
+   ;  PROBE r0 val
+   ;  JNE val WALL home_follow_wall
+   ;  JMP step
+   ;  JMP skip_init
+
+home_direct:
     CALL ret home_dir
     CALL ret move_track
     JMP skip_init
@@ -141,6 +155,8 @@ deliver:
     SET val r0
     CALL ret move_track
     DROP
+    ; reset ticks
+    ;AND state 4294965248   ; 0xFFFFF800
     JMP main    ; re-initialize this ant for next mission
 
 ; ══════════════════════════════════════════════
@@ -197,19 +213,18 @@ mb_s:
     JMP r7
 
 ; return random direction to move
-; TODO optimize for wall/prev instead of rejection loop
+; TODO optimize for prev instead of rejection loop
 move_rand:
-    SET subret ret
-move_rand_loop:
     RANDOM val 4
     ADD val 1
-    PROBE val 
-    JEQ r0 1 move_rand_loop ; don't move into wall
     SET scratch val
-    CALL ret get_prev
-    JEQ val scratch move_rand_loop ; don't step back to the cell we just came from
+    ; get_prev
+    SET val state
+    RSHIFT val 24
+    AND val 7
+    JEQ val scratch move_rand ; don't step back to the cell we just came from
     SET val scratch
-    JMP subret
+    JMP ret
 
 ; return opposite direction
 opposite_dir:
@@ -248,31 +263,65 @@ hd_x_first:
     JLT val 0 hd_s
 hd_n:
     SET val N
-    JMP hd_wall_check
+    JMP subret
 hd_s:
     SET val S
-    JMP hd_wall_check
+    JMP subret
 hd_e:
     SET val E
-    JMP hd_wall_check
+    JMP subret
 hd_w:
     SET val W
-hd_wall_check:
-    PROBE val
-    JNE r0 1 hd_no_wall
-    RANDOM val 4
-    ADD val 1
-    JMP hd_wall_check
-hd_no_wall:
     JMP subret
 
 ; move_track: MOVE val, then update dx/dy
 move_track:
-    ; if we try to move into a wall, DON't change dx/dy
     SET subret ret
+    JEQ val 0 mt_skip ; no move TODO: this should never happen?
+
+    ; follow walls
+    SNIFF WALL_SCENT val
+    JNE r0 0 mt_is_wall
     PROBE val
-    JEQ r0 1 mt_skip ; wall
-    JEQ val 0 mt_skip ; no move
+    JNE r0 WALL mt_no_wall
+mt_is_wall:
+    JEQ val N mt_wall_n
+    JEQ val E mt_wall_e
+    JEQ val S mt_wall_s
+    ; TODO hardcode wall following as clockwise for now
+    SET val N
+    JMP mt_check_corner
+mt_wall_n:
+    SET val E
+    JMP mt_check_corner
+mt_wall_e:
+    SET val S
+    JMP mt_check_corner
+mt_wall_s:
+    SET val W
+mt_check_corner:
+    SNIFF WALL_SCENT val
+    JNE r0 0 mt_is_corner
+    PROBE val
+    JNE r0 WALL mt_no_wall
+mt_is_corner:
+    ; back out
+    ;MARK WALL_SCENT 255
+    JEQ val N mt_corner_n
+    JEQ val E mt_corner_e
+    JEQ val S mt_corner_s
+    SET val N
+    JMP mt_no_wall
+mt_corner_n:
+    SET val E
+    JMP mt_no_wall
+mt_corner_e:
+    SET val S
+    JMP mt_check_corner
+mt_corner_s:
+    SET val W
+
+mt_no_wall:
     ; track previous cell
     SET scratch val
     CALL ret opposite_dir   ; val = opposite(dir)
