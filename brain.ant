@@ -1,5 +1,3 @@
-; ── SWARM FORAGER ────────────────────────────
-
 ; ABI
 ; r0 used by directives
 .alias scratch  r1           ; can be clobbered by functions
@@ -86,6 +84,9 @@ home_min_scent_skip:
     SENSE FOOD
     JNE r0 0 grab
 
+    ID
+    MOD r0 10               ; 10% of ants should ignore food scents and keep searching
+    JEQ r0 0 forage_ignore_trail
     ; monotonic FOOD trail?
     SMELL FOOD_SCENT
     JNE r0 0 step
@@ -94,25 +95,26 @@ home_min_scent_skip:
     ; unlike SMELL, follow any scent WEAKER than our current cell
     ; first use fast SMELL instruction to see if we are next to a scent trail
     SMELL LONGFOOD_SCENT
-    JEQ r0 0 gh_longsmell_none
+    JEQ r0 0 f_longsmell_none
     ; TODO: no need to check the scent we just found in r0
     SET r7 0            ; loop direction
     SET val 0           ; min direction
     SET scratch 255     ; min intensity
-gh_smell_food:
+f_smell_food:
     ADD r7 1
-    JEQ r7 5 gh_smell_done
+    JEQ r7 5 f_smell_done
     SNIFF LONGFOOD_SCENT r7
-    JEQ r0 0 gh_smell_food
-    JGT r0 scratch gh_smell_food
+    JEQ r0 0 f_smell_food
+    JGT r0 scratch f_smell_food
     SET scratch r0 ; new min
     SET val r7
-    JMP gh_smell_food
-gh_smell_done:
+    JMP f_smell_food
+f_smell_done:
     SET r0 val
     JNE r0 0 step
-gh_longsmell_none:
+f_longsmell_none:
 
+forage_ignore_trail:
     ; no adjacent food or food pheromone trail:
     CALL ret move_bias
     CALL ret move_track
@@ -126,6 +128,9 @@ step:
     ; move to direction in r0
     ; if moving back to previous position (like at end of food trail), take a
     ; random step instead
+    ; first clear wall field, since if we are stepping toward something we
+    ; should no longer be following a wall
+    AND state 4280287231    ; 0xFF1FFFFF
     CALL ret get_prev
     JNE val r0 step_ahead
     CALL ret move_rand
@@ -149,7 +154,7 @@ go_home:
     SUB val scratch ; clamp value
     MARK FOOD_SCENT val
     set val r0 ; restore current scent
-    SUB val 2  ; TODO: this should be 1.5*num_ticks since last drop
+    SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 food_min_scent_skip
     SET val 0
 food_min_scent_skip:
@@ -161,23 +166,37 @@ food_min_scent_skip:
 
     ; lay down long food trail
     SNIFF LONGFOOD_SCENT here scratch
-    SET r0 255
-    SUB r0 scratch
-    MARK LONGFOOD_SCENT r0
+    JGT scratch 8 home_longfood_exists
+    MARK LONGFOOD_SCENT 255
+home_longfood_exists:
 
     ; follow HOME trail, or fallback to wall-following/direct reckoning
     SMELL HOME_SCENT
     JNE r0 0 step
 
-   ; ; follow walls
-   ;  SET r0 0
-; home_follow_wall:
-   ;  ADD r0 1
-   ;  JEQ r0 5 home_direct
-   ;  PROBE r0 val
-   ;  JNE val WALL home_follow_wall
-   ;  JMP step
-   ;  JMP skip_init
+    ; check wall field
+    ; did our last move hit a wall? (Or are we already following a wall?)
+    SET scratch state
+    AND scratch 14680064    ; 0x00E00000
+    JLT scratch 1 home_direct
+    ; get direction of previous cell, rotate clockwise, and try again so that
+    ; move_track moves along wall
+    SET val state
+    RSHIFT val 24
+    AND val 7
+    MOD val 4
+    ADD val 1
+    ; if n/s is true, follow counterclockwise
+    SET r0 state
+    AND r0 2147483648           ; 0x80000000
+    JEQ r0 0 home_follow_clockwise
+    MOD val 4
+    ADD val 1
+    MOD val 4
+    ADD val 1
+home_follow_clockwise:
+    CALL ret move_track
+    JMP skip_init
 
 home_direct:
     CALL ret home_dir
@@ -320,20 +339,39 @@ move_track:
     PROBE val
     JNE r0 WALL mt_no_wall
 mt_is_wall:
-    JEQ val N mt_wall_n
-    JEQ val E mt_wall_e
-    JEQ val S mt_wall_s
-    ; TODO hardcode wall following as clockwise for now
-    SET val N
-    JMP mt_check_corner
-mt_wall_n:
-    SET val E
-    JMP mt_check_corner
-mt_wall_e:
-    SET val S
-    JMP mt_check_corner
-mt_wall_s:
-    SET val W
+    ; if we are moving in the opposite direction of the wall field, then clear
+    ; the field because we are done following
+    SET scratch val
+    CALL ret opposite_dir   ; val = opposite(dir)
+    set r0 state
+    RSHIFT r0 21
+    AND r0 7                ; r0 = wall field
+    JNE r0 val mt_dont_clear
+    AND state 4280287231    ; 0xFF1FFFFF
+    ; and flip N/S bit so we try alternately cw and ccw following
+    XOR state 2147483648    ; 0x80000000
+    JMP mt_is_wall_forager
+mt_dont_clear:
+    SET val scratch         ; restore val to move direction
+    JNE r0 0 mt_is_wall_forager
+    CARRYING
+    ; set wall field if it is not set
+    JEQ r0 0 mt_is_wall_forager
+    SET scratch val
+    LSHIFT scratch 21
+    OR state scratch
+mt_is_wall_forager:
+    ; rotate clockwise
+    MOD val 4
+    ADD val 1
+    ; if n/s is true, follow counterclockwise
+    SET r7 state
+    AND r7 2147483648           ; 0x80000000
+    JEQ r7 0 mt_check_corner
+    MOD val 4
+    ADD val 1
+    MOD val 4
+    ADD val 1
 mt_check_corner:
     SNIFF WALL_SCENT val
     JNE r0 0 mt_is_corner
@@ -341,24 +379,18 @@ mt_check_corner:
     JNE r0 WALL mt_no_wall
 mt_is_corner:
     ; continue around
-    JEQ val N mt_corner_n
-    JEQ val E mt_corner_e
-    JEQ val S mt_corner_s
-    SET val N
-    JMP mt_dead_end
-mt_corner_n:
-    SET val E
-    JMP mt_dead_end
-mt_corner_e:
-    SET val S
-    JMP mt_dead_end
-mt_corner_s:
-    SET val W
-mt_dead_end:
+    MOD val 4
+    ADD val 1
+    JEQ r7 0 mt_corner_clockwise
+    MOD val 4
+    ADD val 1
+    MOD val 4
+    ADD val 1
+mt_corner_clockwise:
+    ; check for deadend:
     PROBE val
     JNE r0 WALL mt_no_wall
     MARK WALL_SCENT 255
-    JMP mt_skip
 
 mt_no_wall:
     ; track previous cell
