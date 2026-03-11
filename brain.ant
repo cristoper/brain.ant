@@ -1,3 +1,7 @@
+; -- HARVESTER --
+; by https://github.com/cristoper/
+; ---------------
+
 ; ABI
 ; r0 used by directives
 .alias scratch  r1           ; can be clobbered by functions
