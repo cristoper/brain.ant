@@ -39,6 +39,8 @@
 .const BORED_TICKS 180
 .const NONRAND_TICKS 50
 .const RAND_TICKS 4
+.const WALL_TIMEOUT_FORAGE 10
+.const WALL_TIMEOUT_HOME 40
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
@@ -91,7 +93,7 @@ home_min_scent_skip:
 
     ID
     MOD r0 10               ; 10% of ants should ignore food scents and keep searching
-    JEQ r0 0 forage_ignore_trail
+    JEQ r0 0 forage_direct
     ; monotonic FOOD trail?
     SMELL FOOD_SCENT
     JNE r0 0 step
@@ -119,7 +121,38 @@ f_smell_done:
     JNE r0 0 step
 f_longsmell_none:
 
-forage_ignore_trail:
+    ; timeout wall-following
+    SET scratch state
+    RSHIFT scratch 13
+    AND scratch 255          ; wall count field
+    JLT scratch WALL_TIMEOUT_FORAGE mb_check_wall
+    AND state 0xFF1FFFFF    ; clear wall field
+mb_check_wall:
+    ; check wall field
+    ; did our last move hit a wall? (Or are we already following a wall?)
+    SET scratch state
+    AND scratch 14680064    ; 0x00E00000
+    JLT scratch 1 forage_direct
+    ; get direction of previous cell, rotate clockwise, and try again so that
+    ; move_track moves along wall
+    SET val state
+    RSHIFT val 24
+    AND val 7
+    MOD val 4
+    ADD val 1
+    ; if n/s is true, follow counterclockwise
+    SET r0 state
+    AND r0 2147483648           ; 0x80000000
+    JEQ r0 0 forage_follow_clockwise
+    MOD val 4
+    ADD val 1
+    MOD val 4
+    ADD val 1
+forage_follow_clockwise:
+    CALL ret move_track
+    JMP skip_init
+
+forage_direct:
     ; no adjacent food or food pheromone trail:
     CALL ret move_bias
     CALL ret move_track
@@ -127,6 +160,7 @@ forage_ignore_trail:
 grab:
     SET val r0
     CALL ret move_track
+    AND state 0xFF1FFFFF    ; clear wall field
     PICKUP
     JMP skip_init
 step:
@@ -179,6 +213,17 @@ home_longfood_exists:
     SMELL HOME_SCENT
     JNE r0 0 step
 
+; timeout wall-following
+    SET scratch state
+    RSHIFT scratch 13
+    AND scratch 255                                ; wall count field
+    JLT scratch WALL_TIMEOUT_HOME gh_check_wall
+    AND state 0xFF1FFFFF                           ; clear wall field
+    ; and flip N/S bit so we try alternately cw and ccw following
+    ;RANDOM scratch 2
+    ;JEQ scratch 0 mt_dont_clear
+    XOR state 0x80000000 
+gh_check_wall:
     ; check wall field
     ; did our last move hit a wall? (Or are we already following a wall?)
     SET scratch state
@@ -221,10 +266,10 @@ deliver:
 ; ══════════════════════════════════════════════
 ; SUBROUTINES — CALL ret <label>, return JMP ret
 ; Inside subroutine remember to save/restore ret
-; SET r0 ret
+; if calls sub-subroutine
+; SET subret ret
 ; CALL ret subroutine
-; SET ret r0
-; JMP ret
+; JMP subret
 ; ══════════════════════════════════════════════
 
 ; return direction to move according to n/s and e/w bias
@@ -237,39 +282,93 @@ move_bias:
     ; every BORED_TICKS ticks rotate biases
     MOD scratch BORED_TICKS
     JNE scratch 0 mb_no_reverse
-    ;XOR state 3221225472    ; C0000000  ; flip
-    ADD state 1073741824    ; 0x40000000 ; rotate
+    ; move back toward home
+    CALL ret get_x
+    JLT val 0 mb_set_e
+    AND state 0xBFFFFFFF    ; clear E/W
+    JMP mb_set_y
+mb_set_e:
+    OR state 0x40000000     ; set E/W
+mb_set_y:
+    CALL ret get_y
+    JGT val 0 mb_set_n
+    AND state 0x7FFFFFFF    ; clear N/S
+    JMP mb_no_reverse
+mb_set_n:
+    OR state 0x80000000     ; set N/S
 mb_no_reverse:
     ; every NONRAND_TICKS ticks move randomly for NUM_RAND_TICKS ticks
     MOD scratch NONRAND_TICKS
     JGT scratch RAND_TICKS mb_no_rand
     ; TODO inline version of move_rand?
+    AND state 0xFF1FFFFF    ; clear wall field
     CALL ret move_rand
     JMP r7
 mb_no_rand:
+    ; TODO: optimize; i'm out of registers so I have to lookup E/W bool every
+    ; time
+    SET val state
+    RSHIFT val 31
+    AND val 1           ; val = N/S bool
+
     SET scratch state
     RSHIFT scratch 27
-    AND scratch 7
+    AND scratch 7           ; scratch = direction weight
     RANDOM r0 8
-    JGT scratch r0 mb_ns
+    JGT scratch r0 mb_ew_first
+;mb_ns_first:
+    JEQ val N mb_n_first
+    JMP mb_s_first
+mb_ew_first:
     SET scratch state
     RSHIFT scratch 30
     AND scratch 1           ; scratch = E/W bool
-    JEQ scratch 1 mb_e
+    JEQ scratch 1 mb_e_first
+    JMP mb_w_first
+mb_n_first:
+    ;SET val N               ; already set
+    SET scratch state
+    RSHIFT scratch 30
+    AND scratch 1           ; scratch = E/W bool
+    JEQ scratch 1 mb_default_e
+    JMP mb_default_w
+mb_s_first:
+    SET val S
+    SET scratch state
+    RSHIFT scratch 30
+    AND scratch 1           ; scratch = E/W bool
+    JEQ scratch 1 mb_default_e
+    JMP mb_default_w
+mb_w_first:
+    SET r0 val
     SET val W
+    JEQ r0 1 mb_default_n
+    JMP mb_default_s
+mb_e_first:
+    SET r0 val
+    SET val E
+    JEQ r0 1 mb_default_n
+    JMP mb_default_s
+mb_default_w:
+    PROBE val 
+    JNE r0 WALL mb_done
+    SET val w
     JMP r7
-mb_e:
+mb_default_e:
+    PROBE val 
+    JNE r0 WALL mb_done
     SET val E
     JMP r7
-mb_ns:
-    SET val state
-    RSHIFT val 31
-    AND val 1           ; scratch = N/S bool
-    JEQ val 0 mb_s
-    ; val is already set to 1==N
+mb_default_n:
+    PROBE val 
+    JNE r0 WALL mb_done
+    SET val N
     JMP r7
-mb_s:
+mb_default_s:
+    PROBE val 
+    JNE r0 WALL mb_done
     SET val S
+mb_done:
     JMP r7
 
 ; return random direction to move
@@ -312,7 +411,7 @@ home_dir:
     SET r7 val      ; r7 = x
     RANDOM r0 2
     JEQ r0 0 hd_ew_first
-hd_ns_first:
+;hd_ns_first:
     JGT scratch 0 hd_n_first
     JLT scratch 0 hd_s_first
     JGT r7 0 hd_w
@@ -394,13 +493,14 @@ mt_is_wall:
     RSHIFT r0 21
     AND r0 7                    ; r0 = wall field
     JNE r0 0 mt_is_wall_forager ; don't set if already set
-    CARRYING
-    ; set wall field for homing ants if it is not set
-    JEQ r0 0 mt_is_wall_forager
     SET scratch val
     LSHIFT scratch 21
     OR state scratch
+    ; zero wall counter
+    AND state 0xFFE01FFF        ; clear wall count field
 mt_is_wall_forager:
+    ; increment wall count field
+    ADD state 0x00002000
     ; rotate clockwise
     MOD val 4
     ADD val 1
@@ -431,7 +531,6 @@ mt_corner_clockwise:
     PROBE val
     JNE r0 WALL mt_no_wall
     MARK WALL_SCENT 255
-
 mt_no_wall:
     ; if we are moving in the same direction of the wall field, then clear
     ; the field because we are done following
@@ -440,12 +539,7 @@ mt_no_wall:
     AND scratch 7      ; scratch = wall field
     JNE scratch val mt_dont_clear    ; check if moved diretion we tried to initially
     AND state 4280287231        ; 0xFF1FFFFF
-    ; and flip N/S bit so we try alternately cw and ccw following
-    ;RANDOM scratch 2
-    ;JEQ scratch 0 mt_dont_clear
-    ;XOR state 2147483648        ; 0x80000000
 mt_dont_clear:
-
     ; track previous cell
     SET scratch val
     CALL ret opposite_dir   ; val = opposite(dir)
@@ -535,12 +629,9 @@ set_scent_food:
 ; ----
 set_biases:
     AND state 33554431  ; 0x01FFFFFF clear bias fields
-    RANDOM r0 2
-    RANDOM val 2
-    LSHIFT r0 31
-    LSHIFT val 30
-    OR state r0        ; N/S
-    OR state val       ; EW
+    RANDOM r0 4
+    LSHIFT r0 30
+    OR state r0        ; N/S and E/W bits
     RANDOM val 8
     LSHIFT val 27
     OR state val       ; weight
