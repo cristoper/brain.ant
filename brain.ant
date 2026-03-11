@@ -18,7 +18,8 @@
 ; 1 bit E/W bias
 ; 3 bits bias weight
 ; 3 bits direction to previous cell
-; 13 bits unused
+; 3 bits initial wall follow direction
+; 10 bits unused
 ; 11 bit tick timer
 .alias state    r5
 .alias subret   r6           ; meant to save/restore ret for calling subroutines
@@ -233,10 +234,11 @@ move_bias:
     SET scratch state
     AND scratch 2047        ; 0x000007FF
 
-    ; every BORED_TICKS ticks reverse biases
+    ; every BORED_TICKS ticks rotate biases
     MOD scratch BORED_TICKS
     JNE scratch 0 mb_no_reverse
-    XOR state 3221225472    ; C0000000
+    ;XOR state 3221225472    ; C0000000  ; flip
+    ADD state 1073741824    ; 0x40000000 ; rotate
 mb_no_reverse:
     ; every NONRAND_TICKS ticks move randomly for NUM_RAND_TICKS ticks
     MOD scratch NONRAND_TICKS
@@ -304,32 +306,75 @@ gp_s:
 ; home_dir: set val = direction toward nest
 home_dir:
     SET subret ret
+    CALL ret get_y
+    SET scratch val ; scratch = y
+    CALL ret get_x
+    SET r7 val      ; r7 = x
     RANDOM r0 2
-    JEQ r0 0 hd_x_first
-    CALL ret get_y
-    JGT val 0 hd_n
-    JLT val 0 hd_s
-    CALL ret get_x
-    JGT val 0 hd_w
-    JLT val 0 hd_e
-hd_x_first:
-    CALL ret get_x
-    JGT val 0 hd_w
-    JLT val 0 hd_e
-    CALL ret get_y
-    JGT val 0 hd_n
-    JLT val 0 hd_s
-hd_n:
+    JEQ r0 0 hd_ew_first
+hd_ns_first:
+    JGT scratch 0 hd_n_first
+    JLT scratch 0 hd_s_first
+    JGT r7 0 hd_w
+    JLT r7 0 hd_e
+hd_ew_first:
+    JGT r7 0 hd_w_first
+    JLT r7 0 hd_e_first
+    JGT scratch 0 hd_n
+    JLT scratch 0 hd_s
+hd_n_first:
     SET val N
+    JGT r7 0 hd_default_w
+    JLT r7 0 hd_default_e
     JMP subret
-hd_s:
+hd_s_first:
     SET val S
+    JGT r7 0 hd_default_w
+    JLT r7 0 hd_default_e
+    JMP subret
+hd_w_first:
+    SET val W
+    JGT scratch 0 hd_default_n
+    JLT scratch 0 hd_default_s
+    JMP subret
+hd_e_first:
+    SET val E
+    JGT scratch 0 hd_default_n
+    JLT scratch 0 hd_default_s
     JMP subret
 hd_e:
     SET val E
     JMP subret
 hd_w:
     SET val W
+    JMP subret
+hd_n:
+    SET val N
+    JMP subret
+hd_s:
+    SET val S
+    JMP subret
+hd_default_w:
+    PROBE val
+    JNE r0 WALL hd_done
+    SET val W
+    JMP subret
+hd_default_e:
+    PROBE val
+    JNE r0 WALL hd_done
+    SET val E
+    JMP subret
+hd_default_n:
+    PROBE val
+    JNE r0 WALL hd_done
+    SET val N
+    JMP subret
+hd_default_s:
+    PROBE val
+    JNE r0 WALL hd_done
+    SET val S
+    JMP subret
+hd_done:
     JMP subret
 
 ; move_track: MOVE val, then update dx/dy
@@ -345,21 +390,12 @@ move_track:
 mt_is_wall:
     ; if we are moving in the opposite direction of the wall field, then clear
     ; the field because we are done following
-    SET scratch val
-    CALL ret opposite_dir   ; val = opposite(dir)
     set r0 state
     RSHIFT r0 21
-    AND r0 7                ; r0 = wall field
-    JNE r0 val mt_dont_clear
-    AND state 4280287231    ; 0xFF1FFFFF
-    ; and flip N/S bit so we try alternately cw and ccw following
-    XOR state 2147483648    ; 0x80000000
-    JMP mt_is_wall_forager
-mt_dont_clear:
-    SET val scratch         ; restore val to move direction
-    JNE r0 0 mt_is_wall_forager
+    AND r0 7                    ; r0 = wall field
+    JNE r0 0 mt_is_wall_forager ; don't set if already set
     CARRYING
-    ; set wall field if it is not set
+    ; set wall field for homing ants if it is not set
     JEQ r0 0 mt_is_wall_forager
     SET scratch val
     LSHIFT scratch 21
@@ -397,6 +433,19 @@ mt_corner_clockwise:
     MARK WALL_SCENT 255
 
 mt_no_wall:
+    ; if we are moving in the same direction of the wall field, then clear
+    ; the field because we are done following
+    set scratch state
+    RSHIFT scratch 21
+    AND scratch 7      ; scratch = wall field
+    JNE scratch val mt_dont_clear    ; check if moved diretion we tried to initially
+    AND state 4280287231        ; 0xFF1FFFFF
+    ; and flip N/S bit so we try alternately cw and ccw following
+    ;RANDOM scratch 2
+    ;JEQ scratch 0 mt_dont_clear
+    ;XOR state 2147483648        ; 0x80000000
+mt_dont_clear:
+
     ; track previous cell
     SET scratch val
     CALL ret opposite_dir   ; val = opposite(dir)
