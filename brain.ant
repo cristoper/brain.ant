@@ -36,12 +36,13 @@
 .const W 4
 .const WALL 1
 
-.const BORED_TICKS 220
-.const NONRAND_TICKS 40
+.const BORED_TICKS 240
+.const NONRAND_TICKS 24
 .const RAND_TICKS 8
-.const WALL_TIMEOUT_FORAGE 20
-.const WALL_TIMEOUT_HOME 38
+.const WALL_TIMEOUT_FORAGE 18
+.const WALL_TIMEOUT_HOME 36
 .const FOOD_COOLDOWN 4
+.const SCOUT_RATIO 2
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
@@ -138,6 +139,7 @@ ff_timer:
     ; every BORED_TICKS ticks rotate biases
     MOD scratch BORED_TICKS
     JNE scratch 0 ff_no_reverse
+    AND state 0xFF1FFFFF    ; clear wall field
     ; move back toward home
     ;CALL ret get_x
     SET val dx
@@ -155,13 +157,15 @@ ff_set_n:
     JMP ff_timer_end
 ff_no_reverse:
     ; every NONRAND_TICKS ticks move randomly for NUM_RAND_TICKS ticks
+    ID val
+    MOD val SCOUT_RATIO
+    JEQ val 0 ff_timer_end  ; scouts don't move randomly
     MOD scratch NONRAND_TICKS
     JGT scratch RAND_TICKS ff_timer_end
     ;CALL ret move_rand
     ; TODO: avoid moving to prev?
     RANDOM val 4
     ADD val 1
-    AND state 0xFF1FFFFF    ; clear wall field
     CALL ret move_track
     JMP skip_init
 ff_timer_end:
