@@ -10,7 +10,8 @@
 ; nav structure:
 ; 8 bits food trail intensity
 ; 8 bits home trail intensity
-; 16 bits free
+; 12 bits free
+; 4 bits food cooldown time
 .alias nav    r4
 ; state structure
 ; 1 bit N/S bias
@@ -20,9 +21,9 @@
 ; 3 bits initial wall follow direction
 ; 10 bits unused
 ; 11 bit tick timer
-.alias state    r5
-.alias dx r6           ; meant to save/restore ret for calling subroutines
-.alias dy r7
+.alias state   r5
+.alias dx      r6           ; meant to save/restore ret for calling subroutines
+.alias dy      r7
 
 ; Constants
 .const FOOD_SCENT CH_GREEN
@@ -35,11 +36,12 @@
 .const W 4
 .const WALL 1
 
-.const BORED_TICKS 180
-.const NONRAND_TICKS 50
-.const RAND_TICKS 4
+.const BORED_TICKS 220
+.const NONRAND_TICKS 40
+.const RAND_TICKS 10
 .const WALL_TIMEOUT_FORAGE 10
 .const WALL_TIMEOUT_HOME 50
+.const FOOD_COOLDOWN 4
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
@@ -96,7 +98,10 @@ home_min_scent_skip:
 forage_food:
     SENSE FOOD
     JNE r0 0 grab
-
+    
+    SET r0 nav
+    AND r0 0xF  ; check cooldown
+    JGT r0 0 f_decrement_cooldown
     ; monotonic FOOD trail?
     SMELL FOOD_SCENT
     JNE r0 0 step
@@ -106,7 +111,7 @@ forage_food:
     ; first use fast SMELL instruction to see if we are next to a scent trail
     SMELL LONGFOOD_SCENT
     JEQ r0 0 f_longsmell_none
-    SET ret 0            ; loop direction
+    SET ret 0           ; loop direction
     SET val 0           ; min direction
     SET scratch 255     ; min intensity
 f_smell_food:
@@ -122,15 +127,19 @@ f_smell_done:
     SET r0 val
     JNE r0 0 step
 f_longsmell_none:
+    JMP f_walls
+f_decrement_cooldown:
+    SUB nav 1 ; decrement cooldown
 
+f_walls:
     ; timeout wall-following
     SET scratch state
     RSHIFT scratch 13
     AND scratch 255         ; wall count field
-    JLT scratch WALL_TIMEOUT_FORAGE mb_check_wall
+    JLT scratch WALL_TIMEOUT_FORAGE f_check_wall
     AND state 0xFF1FFFFF    ; clear wall field
     JMP forage_direct
-mb_check_wall:
+f_check_wall:
     ; check wall field
     ; did our last move hit a wall? (Or are we already following a wall?)
     SET scratch state
@@ -177,6 +186,8 @@ step:
     RSHIFT val 24
     AND val 7               ; val = prev
     JNE val r0 step_ahead
+    ; ignore food trails for cooldown period to help disperse foragers
+    OR nav FOOD_COOLDOWN
     CALL ret move_rand
     CALL ret move_track
     JMP skip_init
