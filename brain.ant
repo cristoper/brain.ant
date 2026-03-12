@@ -10,8 +10,7 @@
 ; nav structure:
 ; 8 bits food trail intensity
 ; 8 bits home trail intensity
-; 8 bits dx centered at 127
-; 8 bits dy centered at 127
+; 16 bits free
 .alias nav    r4
 ; state structure
 ; 1 bit N/S bias
@@ -22,8 +21,8 @@
 ; 10 bits unused
 ; 11 bit tick timer
 .alias state    r5
-.alias subret   r6           ; meant to save/restore ret for calling subroutines
-; r7 unreserved
+.alias dx r6           ; meant to save/restore ret for calling subroutines
+.alias dy r7
 
 ; Constants
 .const FOOD_SCENT CH_GREEN
@@ -40,7 +39,7 @@
 .const NONRAND_TICKS 50
 .const RAND_TICKS 4
 .const WALL_TIMEOUT_FORAGE 10
-.const WALL_TIMEOUT_HOME 40
+.const WALL_TIMEOUT_HOME 50
 
 ; ── Roles (visible in simulation viewer) ──
 .tag 0 foraging
@@ -49,16 +48,22 @@
 main:
     ; set initial scent strengths
     AND nav 0       ; clear nav reg
+    SET dx 0
+    SET dy 0
     SET val 255
     LSHIFT val 16
     OR nav val      ; home
     LSHIFT val 8
     OR nav val      ; food
-    ; set initial position to 0,0
-    OR nav 32639    ; 0x7F7F
 
     ; select direction biases and weights
-    CALL ret set_biases
+    AND state 33554431  ; 0x01FFFFFF clear bias fields
+    RANDOM r0 4
+    LSHIFT r0 30
+    OR state r0        ; N/S and E/W bits
+    RANDOM val 8
+    LSHIFT val 27
+    OR state val       ; weight
 skip_init:
     ADD state 1     ; increment ticks counter
     CARRYING
@@ -70,30 +75,28 @@ forage:
     ;MARK EXPLORED_SCENT 255
 
     ; lay down homing trail
-    ; TODO small optimization skip marking if scent_home = 0
-    CALL ret scent_home
+    SET val nav
+    RSHIFT val 16
+    AND val 0xFF        ; val = home scent field
+    JEQ val 0 forage_food
     SNIFF HOME_SCENT here scratch
-    set r0 val ; save current scent val
-    SUB val scratch ; clamp value
-    MARK HOME_SCENT val
+    set r0 val          ; save current scent val
+    SUB r0 scratch      ; clamp value
+    MARK HOME_SCENT r0
 
-    set val r0 ; restore current scent
     SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 home_min_scent_skip
     SET val 0
 home_min_scent_skip:
     ; set scent home
-    AND nav 4278255615  ; 0xFF00FFFF clear home field
-    AND val 255
+    AND nav 0xFF00FFFF  ; clear home field
     LSHIFT val 16
     OR nav val
 
+forage_food:
     SENSE FOOD
     JNE r0 0 grab
 
-    ID
-    MOD r0 10               ; 10% of ants should ignore food scents and keep searching
-    JEQ r0 0 forage_direct
     ; monotonic FOOD trail?
     SMELL FOOD_SCENT
     JNE r0 0 step
@@ -103,18 +106,17 @@ home_min_scent_skip:
     ; first use fast SMELL instruction to see if we are next to a scent trail
     SMELL LONGFOOD_SCENT
     JEQ r0 0 f_longsmell_none
-    ; TODO: no need to check the scent we just found in r0
-    SET r7 0            ; loop direction
+    SET ret 0            ; loop direction
     SET val 0           ; min direction
     SET scratch 255     ; min intensity
 f_smell_food:
-    ADD r7 1
-    JEQ r7 5 f_smell_done
-    SNIFF LONGFOOD_SCENT r7
+    ADD ret 1
+    JEQ ret 5 f_smell_done
+    SNIFF LONGFOOD_SCENT ret
     JEQ r0 0 f_smell_food
     JGT r0 scratch f_smell_food
     SET scratch r0 ; new min
-    SET val r7
+    SET val ret
     JMP f_smell_food
 f_smell_done:
     SET r0 val
@@ -124,9 +126,10 @@ f_longsmell_none:
     ; timeout wall-following
     SET scratch state
     RSHIFT scratch 13
-    AND scratch 255          ; wall count field
+    AND scratch 255         ; wall count field
     JLT scratch WALL_TIMEOUT_FORAGE mb_check_wall
     AND state 0xFF1FFFFF    ; clear wall field
+    JMP forage_direct
 mb_check_wall:
     ; check wall field
     ; did our last move hit a wall? (Or are we already following a wall?)
@@ -160,7 +163,6 @@ forage_direct:
 grab:
     SET val r0
     CALL ret move_track
-    AND state 0xFF1FFFFF    ; clear wall field
     PICKUP
     JMP skip_init
 step:
@@ -169,8 +171,11 @@ step:
     ; random step instead
     ; first clear wall field, since if we are stepping toward something we
     ; should no longer be following a wall
-    AND state 4280287231    ; 0xFF1FFFFF
-    CALL ret get_prev
+    AND state 0xFF1FFFFF
+    ; get_prev
+    SET val state
+    RSHIFT val 24
+    AND val 7               ; val = prev
     JNE val r0 step_ahead
     CALL ret move_rand
     CALL ret move_track
@@ -187,28 +192,30 @@ go_home:
 
     ; lay down food trail
     ; TODO small optimization skip marking if scent_home = 0
-    CALL ret scent_food
+    ; scent_food
+    SET val nav
+    RSHIFT val 24
+    AND val 255                     ; val = scent_food
+    JEQ val 0 gh_lay_longfood
     SNIFF FOOD_SCENT here scratch
-    set r0 val ; save current scent val
-    SUB val scratch ; clamp value
-    MARK FOOD_SCENT val
-    set val r0 ; restore current scent
-    SUB val 3  ; TODO: this should be 1.5*num_ticks since last drop
+    set r0 val                      ; save current scent val
+    SUB r0 scratch                  ; clamp value
+    MARK FOOD_SCENT r0
+    SUB val 2  ; TODO: this should be 1.5*num_ticks since last drop
     JGT val 0 food_min_scent_skip
     SET val 0
 food_min_scent_skip:
     ; set scent food
-    AND nav 16777215    ; 0xFFFFFF clear food field
-    AND val 255
+    AND nav 16777215                ; 0xFFFFFF clear food field
     LSHIFT val 24
     OR nav val
 
+gh_lay_longfood:
     ; lay down long food trail
     SNIFF LONGFOOD_SCENT here scratch
     JGT scratch 8 home_longfood_exists
     MARK LONGFOOD_SCENT 255
 home_longfood_exists:
-
     ; follow HOME trail, or fallback to wall-following/direct reckoning
     SMELL HOME_SCENT
     JNE r0 0 step
@@ -221,7 +228,7 @@ home_longfood_exists:
     AND state 0xFF1FFFFF                           ; clear wall field
     ; and flip N/S bit so we try alternately cw and ccw following
     ;RANDOM scratch 2
-    ;JEQ scratch 0 mt_dont_clear
+    ;JEQ scratch 0 gh_check_wall
     XOR state 0x80000000 
 gh_check_wall:
     ; check wall field
@@ -257,11 +264,13 @@ deliver:
     CALL ret move_track
     DROP
     ; move back toward food source
-    CALL ret get_prev
+    SET val state
+    RSHIFT val 24
+    AND val 7       ; val = prev
     MOVE val
     ; reset ticks
     ;AND state 4294965248   ; 0xFFFFF800
-    JMP main    ; re-initialize this ant for next mission
+    JMP main        ; re-initialize this ant for next mission
 
 ; ══════════════════════════════════════════════
 ; SUBROUTINES — CALL ret <label>, return JMP ret
@@ -274,24 +283,23 @@ deliver:
 
 ; return direction to move according to n/s and e/w bias
 move_bias:
-    SET r7 ret
     ; get ticks
     SET scratch state
-    AND scratch 2047        ; 0x000007FF
+    AND scratch 0x7FF  ; scratch = tick count
 
     ; every BORED_TICKS ticks rotate biases
     MOD scratch BORED_TICKS
     JNE scratch 0 mb_no_reverse
     ; move back toward home
-    CALL ret get_x
+    ;CALL ret get_x
+    SET val dx
     JLT val 0 mb_set_e
     AND state 0xBFFFFFFF    ; clear E/W
     JMP mb_set_y
 mb_set_e:
     OR state 0x40000000     ; set E/W
 mb_set_y:
-    CALL ret get_y
-    JGT val 0 mb_set_n
+    JGT dy 0 mb_set_n
     AND state 0x7FFFFFFF    ; clear N/S
     JMP mb_no_reverse
 mb_set_n:
@@ -300,17 +308,18 @@ mb_no_reverse:
     ; every NONRAND_TICKS ticks move randomly for NUM_RAND_TICKS ticks
     MOD scratch NONRAND_TICKS
     JGT scratch RAND_TICKS mb_no_rand
-    ; TODO inline version of move_rand?
-    AND state 0xFF1FFFFF    ; clear wall field
-    CALL ret move_rand
-    JMP r7
+    ;CALL ret move_rand
+    ; TODO: avoid moving to prev?
+    RANDOM val 4
+    ADD val 1
+    JMP ret
 mb_no_rand:
     ; TODO: optimize; i'm out of registers so I have to lookup E/W bool every
     ; time
     SET val state
     RSHIFT val 31
     AND val 1           ; val = N/S bool
-
+    ; get weight
     SET scratch state
     RSHIFT scratch 27
     AND scratch 7           ; scratch = direction weight
@@ -353,39 +362,43 @@ mb_default_w:
     PROBE val 
     JNE r0 WALL mb_done
     SET val w
-    JMP r7
+    JMP ret
 mb_default_e:
     PROBE val 
     JNE r0 WALL mb_done
     SET val E
-    JMP r7
+    JMP ret
 mb_default_n:
     PROBE val 
     JNE r0 WALL mb_done
     SET val N
-    JMP r7
+    JMP ret
 mb_default_s:
     PROBE val 
     JNE r0 WALL mb_done
     SET val S
 mb_done:
-    JMP r7
+    JMP ret
 
 ; return random direction to move
-; TODO optimize for prev instead of rejection loop
 move_rand:
     RANDOM val 4
     ADD val 1
-    SET scratch val
     ; get_prev
-    SET val state
-    RSHIFT val 24
-    AND val 7
-    JEQ val scratch move_rand ; don't step back to the cell we just came from
-    SET val scratch
+    SET scratch state
+    RSHIFT scratch 24
+    AND scratch 7
+    JNE val scratch rand_done
+    MOD val 4
+    ADD val 1           ; rotate val if it would have moved to prev
+rand_done:
     JMP ret
 
 ; return opposite direction
+; MOD val 4
+; ADD val 1
+; MOD val 4
+; ADD val 1
 opposite_dir:
    JEQ val N gp_n
    JEQ val E gp_e
@@ -404,86 +417,80 @@ gp_s:
 
 ; home_dir: set val = direction toward nest
 home_dir:
-    SET subret ret
-    CALL ret get_y
-    SET scratch val ; scratch = y
-    CALL ret get_x
-    SET r7 val      ; r7 = x
     RANDOM r0 2
     JEQ r0 0 hd_ew_first
 ;hd_ns_first:
-    JGT scratch 0 hd_n_first
-    JLT scratch 0 hd_s_first
-    JGT r7 0 hd_w
-    JLT r7 0 hd_e
+    JGT dy 0 hd_n_first
+    JLT dy 0 hd_s_first
+    JGT dx 0 hd_w
+    JLT dx 0 hd_e
 hd_ew_first:
-    JGT r7 0 hd_w_first
-    JLT r7 0 hd_e_first
-    JGT scratch 0 hd_n
-    JLT scratch 0 hd_s
+    JGT dx 0 hd_w_first
+    JLT dx 0 hd_e_first
+    JGT dy 0 hd_n
+    JLT dy 0 hd_s
 hd_n_first:
     SET val N
-    JGT r7 0 hd_default_w
-    JLT r7 0 hd_default_e
-    JMP subret
+    JGT dx 0 hd_default_w
+    JLT dx 0 hd_default_e
+    JMP ret
 hd_s_first:
     SET val S
-    JGT r7 0 hd_default_w
-    JLT r7 0 hd_default_e
-    JMP subret
+    JGT dx 0 hd_default_w
+    JLT dx 0 hd_default_e
+    JMP ret
 hd_w_first:
     SET val W
-    JGT scratch 0 hd_default_n
-    JLT scratch 0 hd_default_s
-    JMP subret
+    JGT dy 0 hd_default_n
+    JLT dy 0 hd_default_s
+    JMP ret
 hd_e_first:
     SET val E
-    JGT scratch 0 hd_default_n
-    JLT scratch 0 hd_default_s
-    JMP subret
+    JGT dy 0 hd_default_n
+    JLT dy 0 hd_default_s
+    JMP ret
 hd_e:
     SET val E
-    JMP subret
+    JMP ret
 hd_w:
     SET val W
-    JMP subret
+    JMP ret
 hd_n:
     SET val N
-    JMP subret
+    JMP ret
 hd_s:
     SET val S
-    JMP subret
+    JMP ret
 hd_default_w:
     PROBE val
     JNE r0 WALL hd_done
     SET val W
-    JMP subret
+    JMP ret
 hd_default_e:
     PROBE val
     JNE r0 WALL hd_done
     SET val E
-    JMP subret
+    JMP ret
 hd_default_n:
     PROBE val
     JNE r0 WALL hd_done
     SET val N
-    JMP subret
+    JMP ret
 hd_default_s:
     PROBE val
     JNE r0 WALL hd_done
     SET val S
-    JMP subret
+    JMP ret
 hd_done:
-    JMP subret
+    JMP ret
 
 ; move_track: MOVE val, then update dx/dy
 move_track:
-    SET subret ret
     JEQ val 0 mt_skip ; no move TODO: this should never happen?
 
     ; follow walls
-    SNIFF WALL_SCENT val
-    JNE r0 0 mt_is_wall
+    ;SNIFF WALL_SCENT val
+    ;JNE r0 0 mt_is_wall
     PROBE val
     JNE r0 WALL mt_no_wall
 mt_is_wall:
@@ -505,23 +512,23 @@ mt_is_wall_forager:
     MOD val 4
     ADD val 1
     ; if n/s is true, follow counterclockwise
-    SET r7 state
-    AND r7 2147483648           ; 0x80000000
-    JEQ r7 0 mt_check_corner
+    SET scratch state
+    AND scratch 0x80000000
+    JEQ scratch 0 mt_check_corner
     MOD val 4
     ADD val 1
     MOD val 4
     ADD val 1
 mt_check_corner:
-    SNIFF WALL_SCENT val
-    JNE r0 0 mt_is_corner
+    ;SNIFF WALL_SCENT val
+    ;JNE r0 0 mt_is_corner
     PROBE val
     JNE r0 WALL mt_no_wall
 mt_is_corner:
     ; continue around
     MOD val 4
     ADD val 1
-    JEQ r7 0 mt_corner_clockwise
+    JEQ scratch 0 mt_corner_clockwise
     MOD val 4
     ADD val 1
     MOD val 4
@@ -536,30 +543,37 @@ mt_no_wall:
     ; the field because we are done following
     set scratch state
     RSHIFT scratch 21
-    AND scratch 7      ; scratch = wall field
-    JNE scratch val mt_dont_clear    ; check if moved diretion we tried to initially
-    AND state 4280287231        ; 0xFF1FFFFF
+    AND scratch 7                   ; scratch = wall field
+    JNE scratch val mt_dont_clear   ; check if moved direction we tried to initially
+    AND state 4280287231            ; 0xFF1FFFFF
 mt_dont_clear:
     ; track previous cell
     SET scratch val
-    CALL ret opposite_dir   ; val = opposite(dir)
-    CALL ret set_prev       ; prev = val
+    ;CALL ret opposite_dir   ; val = opposite(dir)
+    MOD val 4
+    ADD val 1
+    MOD val 4
+    ADD val 1               ; val = opposite(val)
+    ;CALL ret set_prev      ; prev = val
+    AND state 4177526783    ; 0xF8FFFFFF clear prev field
+    LSHIFT val 24
+    OR state val
     MOVE scratch
     JEQ scratch 1 mt_n
     JEQ scratch 2 mt_e
     JEQ scratch 3 mt_s
-    SUB nav 256   ; decrement x field
-    JMP subret
+    SUB dx 1   ; decrement x field
+    JMP ret
 mt_n:
-    SUB nav 1     ; decrement y field
-    JMP subret
+    SUB dy 1     ; decrement y field
+    JMP ret
 mt_e:
-    ADD nav 256   ; increment x field
-    JMP subret
+    ADD dx 1   ; increment x field
+    JMP ret
 mt_s:
-    ADD nav 1     ; increment y field
+    ADD dy 1     ; increment y field
 mt_skip:
-    JMP subret
+    JMP ret
 
 get_prev:
     SET val state
@@ -568,71 +582,7 @@ get_prev:
     JMP ret
 
 set_prev:
-    AND state 4177526783    ; 0xF8FFFFFF clear prev field
+    AND state 0xF8FFFFFF    ; clear prev field
     LSHIFT val 24
     OR state val
-    JMP ret
-
-get_x:
-    SET val nav
-    RSHIFT val 8
-    AND val 255
-    SUB val 127
-    JMP ret
-
-get_y:
-    SET val nav
-    AND val 255
-    SUB val 127
-    JMP ret
-
-set_x:
-    AND nav 4294902015      ; 0xFFFF00FF clear dx
-    ADD val 127
-    LSHIFT val 8
-    OR nav val
-    JMP ret
-
-set_y:
-    AND nav 4294967040      ; 0xFFFF00 clear dy
-    ADD val 127
-    OR nav val
-    JMP ret
-
-; ------ scents -----
-scent_home:
-    SET val nav
-    RSHIFT val 16
-    AND val 255             ; 0xFF
-    JMP ret
-
-scent_food:
-    SET val nav
-    RSHIFT val 24
-    AND val 255             ; 0xFF
-    JMP ret
-
-set_scent_home:
-    AND nav 4278255615      ; 0xFF00FFFF clear home field
-    AND val 0xFF
-    LSHIFT val 16
-    OR nav val
-    JMP ret
-
-set_scent_food:
-    AND nav 16777215        ; 0x00FFFF clear food field
-    AND val 0xFF
-    LSHIFT val 24
-    OR nav val
-    JMP ret
-
-; ----
-set_biases:
-    AND state 33554431  ; 0x01FFFFFF clear bias fields
-    RANDOM r0 4
-    LSHIFT r0 30
-    OR state r0        ; N/S and E/W bits
-    RANDOM val 8
-    LSHIFT val 27
-    OR state val       ; weight
     JMP ret
